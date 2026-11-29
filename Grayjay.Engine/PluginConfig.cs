@@ -56,6 +56,23 @@ namespace Grayjay.Engine
 
         public List<PluginSetting> Settings { get; set; } = new List<PluginSetting>();
 
+        public Dictionary<string, int>? MinAppVersion { get; set; }
+
+        public int? GetRequiredAppVersion(string platform = "desktop")
+        {
+            if (MinAppVersion == null)
+                return null;
+            foreach (var pair in MinAppVersion)
+                if (string.Equals(pair.Key, platform, StringComparison.OrdinalIgnoreCase))
+                    return pair.Value;
+            return null;
+        }
+        public bool IsSupportedByApp(int appVersion, string platform = "desktop")
+        {
+            var required = GetRequiredAppVersion(platform);
+            return required == null || appVersion >= required.Value;
+        }
+
         private bool? _allowAnywhereVal = null;
         private bool _allowAnywhere
         {
