@@ -9,6 +9,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Runtime.InteropServices;
@@ -54,6 +55,38 @@ namespace Grayjay.Engine.Packages
         public object Socket(string url, ScriptObject headers = null, bool useAuth = false)
         {
             throw new NotSupportedException("WebSocket is not supported by the curl-impersonate HTTP implementation.");
+        }
+
+        private static HttpResponseMessage SendExchange(HttpRequestMessage request, int remaining, string target, bool builtInHeaders, int timeoutMs)
+        {
+            var requestHeaders = request.Headers.Select(h => new KeyValuePair<string, string>(h.Key, string.Join("; ", h.Value))).ToList();
+            if (request.Content != null) requestHeaders.AddRange(request.Content.Headers.Select(h => new KeyValuePair<string, string>(h.Key, string.Join("; ", h.Value))));
+            var reply = Libcurl.Perform(new Libcurl.Request
+            {
+                Url = request.RequestUri!.AbsoluteUri, Method = request.Method.Method, Headers = requestHeaders,
+                Body = request.Content?.ReadAsByteArrayAsync().GetAwaiter().GetResult(), ImpersonateTarget = target,
+                UseBuiltInHeaders = builtInHeaders, TimeoutMs = Math.Min(remaining, timeoutMs),
+                FollowRedirects = false, MaxResponseBytes = 1024 * 1024
+            });
+            var message = new HttpResponseMessage((System.Net.HttpStatusCode)reply.Status) { Content = new ByteArrayContent(reply.BodyBytes) };
+            foreach (var header in reply.Headers)
+                if (!message.Headers.TryAddWithoutValidation(header.Key, header.Value)) message.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            return message;
+        }
+        [ScriptMember("renewAuth")]
+        public bool RenewAuth(ScriptObject options)
+        {
+            try
+            {
+                var json = (string)_plugin.GetUnderlyingEngine().Script.JSON.stringify(options);
+                if (json.Length > 1024 * 1024) return false;
+                var request = System.Text.Json.JsonSerializer.Deserialize<PluginAuthExchangeOptions>(json, new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                if (request != null) request.AuthHeaders ??= _clientAuth.DoApplyAuthHeaders;
+                return request != null && (_plugin.AuthRenewalClient ?? _plugin.HttpClientAuth).ExchangeAuth(request,
+                    (message, remaining) => SendExchange(message, remaining, request.ImpersonateTarget ?? _clientAuth.DefaultImpersonateTarget,
+                        request.UseBuiltInHeaders ?? _clientAuth.DefaultUseBuiltInHeaders, _clientAuth.DefaultTimeoutMs));
+            }
+            catch { return false; }
         }
 
         [ScriptMember("batch")]
@@ -146,6 +179,16 @@ namespace Grayjay.Engine.Packages
                 throw new ScriptImplementationException(_plugin.Config, $"Attempted to access non-whitelisted url: {d.Url}\nAdd it to your config");
 
             client ??= d.UseAuth ? _clientAuth : _client;
+            if (_plugin.AuthRenewalClient is { } renewalClient)
+            {
+                var response = renewalClient.RequestAuthRenewal(d.Method, d.Url, d.Body, d.Headers, client.UseAuth, (request, remaining)
+                    => SendExchange(request, remaining, d.ImpersonateTarget ?? client.DefaultImpersonateTarget,
+                        d.UseBuiltInHeaders ?? client.DefaultUseBuiltInHeaders, d.TimeoutMs > 0 ? d.TimeoutMs : client.DefaultTimeoutMs), authHeaders: d.AuthHeaders ?? client.DoApplyAuthHeaders);
+                var safeHeaders = SanitizeResponseHeaders(response.Headers, true).ToDictionaryList();
+                return d.ReturnType == ReturnType.Bytes
+                    ? new ImpJSBytesResponse(_plugin, response.Code, response.Body.AsBytes(), safeHeaders, response.Url)
+                    : new ImpStringResponse(response.Code, response.Body.AsString(), safeHeaders, response.Url);
+            }
             var target = d.ImpersonateTarget ?? client.DefaultImpersonateTarget;
             bool builtInHdrs = d.UseBuiltInHeaders ?? client.DefaultUseBuiltInHeaders;
             int timeoutMs = d.TimeoutMs > 0 ? d.TimeoutMs : client.DefaultTimeoutMs;
@@ -162,7 +205,7 @@ namespace Grayjay.Engine.Packages
 
             var uri = new Uri(d.Url);
             var pluginClient = d.UseAuth ? _plugin.HttpClientAuth : _plugin.HttpClient;
-            pluginClient.ApplyHeaders(uri, d.Headers, d.UseAuth, true);
+            pluginClient.ApplyHeaders(uri, d.Headers, d.UseAuth, true, d.AuthHeaders ?? client.DoApplyAuthHeaders);
 
             var req = new Libcurl.Request
             {
@@ -386,7 +429,7 @@ namespace Grayjay.Engine.Packages
                 var requests = _descriptors.Select(d => new RequestDescriptor
                 {
                     Method = d.Method, Url = d.Url, Headers = d.Headers == null ? null : new HttpHeaders(d.Headers),
-                    Body = AsyncHttp.SnapshotBody(d.Body), UseAuth = d.UseAuth, ReturnType = d.ReturnType,
+                    Body = AsyncHttp.SnapshotBody(d.Body), UseAuth = d.UseAuth, AuthHeaders = d.AuthHeaders, ReturnType = d.ReturnType,
                     TimeoutMs = d.TimeoutMs, ImpersonateTarget = d.ImpersonateTarget, UseBuiltInHeaders = d.UseBuiltInHeaders
                 }).ToArray();
                 return _package._async.Run(() => requests.AsParallel().AsOrdered()
@@ -414,6 +457,7 @@ namespace Grayjay.Engine.Packages
             public string ImpersonateTarget { get; set; }
             public bool? UseBuiltInHeaders { get; set; }
             public bool UseAuth { get; set; }
+            public bool? AuthHeaders { get; set; }
         }
 
         public enum ReturnType { String = 1, Bytes = 2 }
@@ -428,6 +472,7 @@ namespace Grayjay.Engine.Packages
             public bool DefaultUseBuiltInHeaders { get; set; } = true;
             public int DefaultTimeoutMs { get; private set; } = 30000;
             public bool DoApplyCookies { get; set; } = true;
+            public bool DoApplyAuthHeaders { get; set; } = true;
             public bool DoUpdateCookies { get; set; } = true;
             public bool DoAllowNewCookies { get; set; } = true;
 
@@ -462,6 +507,8 @@ namespace Grayjay.Engine.Packages
             [ScriptMember("setTimeout")]
             public void SetTimeout(int timeoutMs) => DefaultTimeoutMs = timeoutMs > 0 ? timeoutMs : 30000;
 
+            [ScriptMember("setDoApplyAuthHeaders")]
+            public void SetDoApplyAuthHeaders(bool apply) => DoApplyAuthHeaders = apply;
             [ScriptMember("setDoApplyCookies")]
             public void SetDoApplyCookies(bool apply) => DoApplyCookies = apply;
 
@@ -586,6 +633,7 @@ namespace Grayjay.Engine.Packages
                 return;
 
             var names = options.PropertyNames;
+            d.AuthHeaders = PackageHttp.ReadAuthHeadersOption(options);
             if (names.Contains("impersonateTarget"))
             {
                 if (options["impersonateTarget"] is string s && !string.IsNullOrWhiteSpace(s))

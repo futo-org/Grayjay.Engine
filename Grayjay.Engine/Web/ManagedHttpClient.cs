@@ -61,7 +61,7 @@ namespace Grayjay.Engine.Web
 
         public Response Request(string method, string url, HttpHeaders headers) => Request(method, url, null, headers);
 
-        public Response Request(string method, string url, object body, HttpHeaders headers)
+        public Response Request(string method, string url, object body, HttpHeaders headers, bool? authHeaders = null)
         {
             try
             {
@@ -81,6 +81,7 @@ namespace Grayjay.Engine.Web
                 foreach (var header in headers)
                     req.Headers.Add(header.Key, header.Value);
 
+                if (authHeaders.HasValue) req.Options.Set(new HttpRequestOptionsKey<bool>("Grayjay.AuthHeaders"), authHeaders.Value);
                 BeforeRequest(req);
 
                 if (body != null)
@@ -106,6 +107,7 @@ namespace Grayjay.Engine.Web
                 if (!headers.Any(x => x.Key.ToLower() == "user-agent"))
                     req.Headers.Add("User-Agent", UserAgent);
 
+                if (authHeaders.HasValue) req.Options.Set(new HttpRequestOptionsKey<bool>("Grayjay.AuthHeaders"), authHeaders.Value);
                 BeforeRequest(req);
 
                 if (body != null)

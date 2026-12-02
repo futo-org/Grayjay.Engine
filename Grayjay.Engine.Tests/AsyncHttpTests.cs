@@ -279,4 +279,43 @@ public class AsyncHttpTests
         using var plugin = CreatePlugin();
         Assert.AreEqual(true, (bool)plugin.RawEvaluate("bridge.supportedFeatures.includes('AsyncHttp') && bridge.supportedFeatures.includes('AsyncHttpImp')"));
     }
+    [DataTestMethod]
+    [DataRow("http")]
+    [DataRow("httpimp")]
+    [Timeout(15000)]
+    public void AuthHeaderOptionsAreSnapshottedAcrossAsyncEntryPoints(string api)
+    {
+        using var server = new LocalServer();
+        using var plugin = CreatePlugin();
+        var result = (string)Await(plugin, $$$"""
+            (async () => {
+                const url = '{{{server.Url}}}/headers';
+                const options = {authHeaders:false};
+                const client = {{{api}}}.getDefaultClient(true);
+                const requests = [
+                    {{{api}}}.GETAsync(url, {}, true, false, options),
+                    {{{api}}}.POSTAsync(url, 'payload', {}, true, false, options),
+                    {{{api}}}.requestAsync('GET', url, {}, true, false, options),
+                    {{{api}}}.requestWithBodyAsync('POST', url, 'payload', {}, true, false, options),
+                    client.GETAsync(url, {}, false, options),
+                    client.POSTAsync(url, 'payload', {}, false, options),
+                    client.requestAsync('GET', url, {}, false, options),
+                    client.requestWithBodyAsync('POST', url, 'payload', {}, false, options)
+                ];
+                if ('{{{api}}}' === 'httpimp')
+                    requests.push({{{api}}}.batch().GET(url, {}, true, options).executeAsync().then(rs => rs[0]));
+                options.authHeaders = true;
+                return JSON.stringify((await Promise.all(requests)).map(r => ({body:JSON.parse(r.body),privateHeader:r.headers['X-Private'] || r.headers['x-private'] || null})));
+            })()
+            """);
+        using var data = JsonDocument.Parse(result);
+        Assert.AreEqual(api == "httpimp" ? 9 : 8, data.RootElement.GetArrayLength());
+        foreach (var response in data.RootElement.EnumerateArray())
+        {
+            Assert.AreEqual(JsonValueKind.Null, response.GetProperty("body").GetProperty("auth").ValueKind);
+            StringAssert.Contains(response.GetProperty("body").GetProperty("cookie").GetString(), "session=test");
+            Assert.AreEqual(JsonValueKind.Null, response.GetProperty("privateHeader").ValueKind);
+        }
+    }
+
 }

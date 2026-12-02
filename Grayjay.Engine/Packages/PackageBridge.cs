@@ -53,6 +53,8 @@ namespace Grayjay.Engine.Packages
                     "AsyncHttp",
                     "AsyncHttpImp"
                 };
+                features.Add("AuthRenewal");
+                features.Add("PrivateAuthExchange");
                 if (SupportsUMP())
                     features.Add("UMPSource");
                 if (WidevineSupported)
@@ -111,6 +113,9 @@ namespace Grayjay.Engine.Packages
         {
             return _plugin.Descriptor.HasLoggedIn;
         }
+
+        [ScriptMember]
+        public bool renewAuth() => _plugin.HttpClientAuth.RenewAuth();
 
     }
 }

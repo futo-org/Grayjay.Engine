@@ -154,6 +154,8 @@ namespace Grayjay.Engine
                 (update.Packages ?? new List<string>()).Except(Packages ?? new List<string>()).Any() ||
                 (update.PackagesOptional ?? new List<string>()).Except(PackagesOptional ?? new List<string>()).Any())
                 return false;
+            if (System.Text.Json.JsonSerializer.Serialize(GetPlatformAuthentication()?.Credentials) !=
+                System.Text.Json.JsonSerializer.Serialize(update.GetPlatformAuthentication()?.Credentials)) return false;
             if (!string.IsNullOrEmpty(update.DeveloperSubmitUrl) && update.DeveloperSubmitUrl != DeveloperSubmitUrl)
                 return false;
             if (string.IsNullOrEmpty(ScriptPublicKey) || string.IsNullOrEmpty(ScriptSignature) ||
@@ -283,6 +285,22 @@ namespace Grayjay.Engine
         public string UserAgent { get; set; }
         public string LoginButton { get; set; }
         public Dictionary<string, List<string>> DomainHeadersToFind { get; set; }
+        public Dictionary<string, PluginAuthCookieRefreshConfig>? CookieRefresh { get; set; }
+        public Dictionary<string, PluginAuthCredentialBinding> Credentials { get; set; } = new();
+    }
+    public class PluginAuthCredentialBinding
+    {
+        public string Kind { get; set; } = "";
+        public string Domain { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string? NameTemplate { get; set; }
+        public Dictionary<string, string> Selectors { get; set; } = new();
+        public List<string> ExchangeUrls { get; set; } = new();
+    }
+    public class PluginAuthCookieRefreshConfig
+    {
+        public List<string> IdentityCookies { get; set; } = new();
+        public List<string> Cookies { get; set; } = new();
     }
     public class PluginAuthDesktopConfig : PluginAuthConfig
     {

@@ -20,6 +20,8 @@ public static class Libcurl
         public string ImpersonateTarget = "chrome136";
         public bool UseBuiltInHeaders = true;
         public int TimeoutMs = 30000;
+        public bool FollowRedirects = true;
+        public int MaxResponseBytes = int.MaxValue;
         public bool SendCookies = true;
         public bool PersistCookies = true;
     }
@@ -215,6 +217,7 @@ public static class Libcurl
         public Action<ResponseHead>? OnHead;
         public BodyChunkHandler? OnBody;
         public bool HeadDelivered;
+        public int MaxResponseBytes = int.MaxValue;
         public ExceptionDispatchInfo? CallbackError;
         public IntPtr Easy;
         public string RequestUrl = "";
@@ -243,6 +246,7 @@ public static class Libcurl
         var state = (CallbackState)GCHandle.FromIntPtr(userdata).Target!;
         int len = checked((int)sz);
 
+        if (state.OnBody == null && state.Body.Length + len > state.MaxResponseBytes) return (UIntPtr)0;
         if (state.Scratch.Length < len) state.Scratch = new byte[len];
         Marshal.Copy(p, state.Scratch, 0, len);
 
@@ -299,7 +303,7 @@ public static class Libcurl
 
     public static Response Perform(Request req)
     {
-        var state = new CallbackState();
+        var state = new CallbackState { MaxResponseBytes = req.MaxResponseBytes };
         var (status, effectiveUrl) = Execute(req, state);
         return new Response
         {
@@ -354,7 +358,7 @@ public static class Libcurl
                 throw new InvalidOperationException($"curl_easy_impersonate failed: {GetErr(imp)}");
 
             Check(ce_setopt_str(easy, CURLOPT.URL, req.Url));
-            Check(ce_setopt_long(easy, CURLOPT.FOLLOWLOCATION, 1));
+            Check(ce_setopt_long(easy, CURLOPT.FOLLOWLOCATION, req.FollowRedirects ? 1 : 0));
             Check(ce_setopt_long(easy, CURLOPT.MAXREDIRS, 10));
             Check(ce_setopt_long(easy, CURLOPT.CONNECTTIMEOUT_MS, req.TimeoutMs));
             if (state.OnBody == null)

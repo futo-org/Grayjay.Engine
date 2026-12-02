@@ -96,6 +96,25 @@ namespace Grayjay.Engine
 
         public PluginHttpClient HttpClient { get; private set; }
         public PluginHttpClient HttpClientAuth { get; private set; }
+        private readonly ThreadLocal<PluginHttpClient?> _authRenewalClient = new();
+        internal PluginHttpClient? AuthRenewalClient
+        {
+            get => _authRenewalClient.Value;
+            set => _authRenewalClient.Value = value;
+        }
+        internal bool HasAuthRenewalCallback => _engine != null && (bool)_engine.Evaluate("typeof source.renewAuthentication === 'function'");
+        internal bool InvokeAuthRenewalCallback()
+        {
+            var previous = _engine.ContinuationCallback;
+            var renewalClient = AuthRenewalClient;
+            _engine.ContinuationCallback = () => renewalClient?.RenewalDeadlineExceeded != true && (previous?.Invoke() ?? true);
+            try
+            {
+                return (bool)_engine.Evaluate("(function() { const result = source.renewAuthentication(); if (result && typeof result.then === 'function') throw new Error('Authentication renewal must be synchronous'); return result === true; })()");
+            }
+            finally { _engine.ContinuationCallback = previous; }
+        }
+
         public Dictionary<string, PluginHttpClient> HttpClientOthers { get; private set; } = new Dictionary<string, PluginHttpClient>();
         public void RegisterHttpClient(PluginHttpClient httpClient)
         {
@@ -1225,8 +1244,10 @@ namespace Grayjay.Engine
         }
     }
 
-    public class PluginHttpClient : ManagedHttpClient
+    public partial class PluginHttpClient : ManagedHttpClient
     {
+        private readonly HttpMessageHandler? _renewalHandler;
+        private long? _authLoginGeneration;
         private GrayjayPlugin _plugin;
         private ManagedHttpClient _client = new ManagedHttpClient();
         private SourceAuth _auth;
@@ -1239,7 +1260,8 @@ namespace Grayjay.Engine
         public bool DoApplyCookies { get; set; } = true;
         public bool DoAllowNewCookies { get; set; } = true;
 
-        public bool IsLoggedIn => _auth != null;
+        public bool IsLoggedIn => _auth != null && (_plugin?.Descriptor == null ||
+            (_authLoginGeneration == _plugin.Descriptor.AuthLoginGeneration));
 
         private Dictionary<string, Dictionary<string, string>> _currentCookieMap = null;
         private Dictionary<string, Dictionary<string, string>> _otherCookieMap = null;
@@ -1247,12 +1269,17 @@ namespace Grayjay.Engine
         public void SetPlugin(GrayjayPlugin plugin)
         {
             _plugin = plugin;
+            _authLoginGeneration ??= plugin.Descriptor.AuthLoginGeneration;
         }
 
-        public PluginHttpClient(GrayjayPlugin plugin, SourceAuth auth = null, SourceCaptcha captcha = null)
+        public PluginHttpClient(GrayjayPlugin plugin, SourceAuth auth = null, SourceCaptcha captcha = null, HttpMessageHandler? renewalHandler = null)
         {
             _plugin = plugin;
+            _renewalHandler = renewalHandler;
+            _authLoginGeneration = plugin?.Descriptor.AuthLoginGeneration;
+            UseCookies = false;
             _auth = auth;
+            _currentHeaderMap = (auth?.Headers ?? new()).ToDictionary(p => p.Key, p => new Dictionary<string, string>(p.Value));
             _captcha = captcha;
 
             _currentCookieMap = new Dictionary<string, Dictionary<string, string>>();
@@ -1302,14 +1329,52 @@ namespace Grayjay.Engine
             return dict;
         }
 
+        public static IPluginAuthCookieSource? AuthCookieSource { get; set; }
+
+        private bool SyncStoredAuthCookies(Uri uri)
+        {
+            var descriptor = _plugin?.Descriptor;
+            var rules = _plugin?.Config.GetPlatformAuthentication()?.CookieRefresh;
+            if (!IsLoggedIn || !DoApplyCookies || !DoUpdateCookies || descriptor == null || rules == null ||
+                uri.Scheme != Uri.UriSchemeHttps || !_plugin.Config.IsUrlAllowed(uri.AbsoluteUri)) return false;
+            lock (descriptor.AuthRefreshLock)
+            {
+                var expected = descriptor.AuthEncrypted;
+                if (expected == null) return false;
+                var current = descriptor.GetAuth();
+                if (current == null) return false;
+                bool renewed = false;
+                var applied = descriptor.TryRefreshAuth(expected, null, () =>
+                {
+                    lock (_currentCookieMap)
+                        foreach (var (domain, rule) in rules)
+                        {
+                            if (!uri.Host.MatchesDomain(domain) || !PluginAuthCookieRefresh.MatchesLogin(_auth, current, domain, rule) ||
+                                !current.CookieMap.TryGetValue(domain, out var source) || !_currentCookieMap.TryGetValue(domain, out var target)) continue;
+                            foreach (var name in rule.Cookies)
+                                if (source.TryGetValue(name, out var value))
+                                {
+                                    if (!DoAllowNewCookies && !target.ContainsKey(name)) continue;
+                                    renewed |= !target.TryGetValue(name, out var previous) || previous != value;
+                                    target[name] = value;
+                                }
+                                else target.Remove(name);
+                        }
+                }, _authLoginGeneration);
+                return applied && renewed;
+            }
+        }
+
         public override void BeforeRequest(HttpRequestMessage request)
         {
+            if (_auth != null && !IsLoggedIn) return;
+            SyncStoredAuthCookies(request.RequestUri);
             var domain = request.RequestUri.Host.ToLower();
             var auth = _auth;
 
-            if (auth != null)
+            if (auth != null && (request.Options.TryGetValue(new HttpRequestOptionsKey<bool>("Grayjay.AuthHeaders"), out var applyHeaders) ? applyHeaders : DoApplyAuthHeaders))
             {
-                foreach (var header in auth.Headers.Where(x => domain.MatchesDomain(x.Key)).SelectMany(x => x.Value).ToList())
+                foreach (var header in CurrentAuthHeaders().Where(x => domain.MatchesDomain(x.Key)).SelectMany(x => x.Value).ToList())
                 {
                     if (request.Headers.Contains(header.Key))
                         request.Headers.Remove(header.Key);
@@ -1351,14 +1416,16 @@ namespace Grayjay.Engine
         }
 
         
-        public void ApplyHeaders(Uri url, HttpHeaders headers, bool applyAuth = false, bool applyOtherCookies = false)
+        public void ApplyHeaders(Uri url, HttpHeaders headers, bool applyAuth = false, bool applyOtherCookies = false, bool? authHeaders = null)
         {
+            if (applyAuth && _auth != null && !IsLoggedIn) return;
+            if (applyAuth) SyncStoredAuthCookies(url);
             var domain = url.Host.ToLower();
             var auth = _auth;
 
-            if (applyAuth && auth != null)
+            if (applyAuth && auth != null && (authHeaders ?? DoApplyAuthHeaders))
             {
-                foreach (var header in auth.Headers.Where(x => domain.MatchesDomain(x.Key)).SelectMany(x => x.Value).ToList())
+                foreach (var header in CurrentAuthHeaders().Where(x => domain.MatchesDomain(x.Key)).SelectMany(x => x.Value).ToList())
                     headers[header.Key] = header.Value;
             }
 
@@ -1391,8 +1458,9 @@ namespace Grayjay.Engine
                     var existingCookies = headers.Contains("Cookie") ? headers["Cookie"] : null;
                     if (!string.IsNullOrEmpty(existingCookies))
                     {
-                        headers.Remove("Cookie");
-                        headers.Add("Cookie", existingCookies + ";" + cookieString);
+                        var merged = ParseCookies(new[] { existingCookies });
+                        foreach (var cookie in cookiesToApply) merged[cookie.Key] = cookie.Value;
+                        headers["Cookie"] = string.Join(";", merged.Select(c => c.Key + "=" + c.Value));
                     }
                     else
                         headers.Add("Cookie", cookieString);
@@ -1408,150 +1476,104 @@ namespace Grayjay.Engine
         }
         public void ProcessRequest(string method, int responseCode, Uri url, HttpHeaders headers)
         {
-            if (DoUpdateCookies)
-            {
-                var domain = url.Host.ToLower();
-                var domainParts = domain.Split(".");
-                var defaultCookieDomain = "." + string.Join(".", domainParts.Skip(domainParts.Length - 2));
-                foreach (var header in headers)
-                {
-                    if (header.Key.ToLower() == "set-cookie")
-                    {
-                        var domainToUse = domain;
-                        var str = header.Value;
-                        if (string.IsNullOrEmpty(str))
-                            continue;
-                        (var cookieKey, var cookieValue) = CookieStringToPair(str);
-                        if (!string.IsNullOrEmpty(cookieKey) && !string.IsNullOrEmpty(cookieValue))
-                        {
-                            var cookieParts = cookieValue.Split(";");
-                            if (cookieParts.Length == 0)
-                                continue;
-                            cookieValue = cookieParts[0].Trim();
-                            var cookieVariables = cookieParts.Skip(1).Select((it) =>
-                            {
-                                var splitIndex = it.IndexOf("=");
-                                if (splitIndex < 0)
-                                    return (it.Trim().ToLower(), "");
-                                return (it.Substring(0, splitIndex).ToLower().Trim(), it.Substring(splitIndex + 1).Trim());
-                            }).ToDictionary(x => x.Item1, y => y.Item2);
-                            domainToUse = (cookieVariables.ContainsKey("domain")) ? cookieVariables["domain"].ToLower() : defaultCookieDomain;
-                            if (!domainToUse.StartsWith("."))
-                                domainToUse = "." + domainToUse;
-                        }
-
-                        if ((_auth != null || _currentCookieMap.Count != 0))
-                        {
-                            Dictionary<string, string> cookieMap;
-                            if (_currentCookieMap.ContainsKey(domainToUse))
-                                cookieMap = _currentCookieMap[domainToUse];
-                            else
-                            {
-                                var newMap = new Dictionary<string, string>();
-                                _currentCookieMap[domainToUse] = newMap;
-                                cookieMap = newMap;
-                            }
-                            if (cookieMap.ContainsKey(cookieKey) || DoAllowNewCookies)
-                                cookieMap[cookieKey] = cookieValue;
-                        }
-                        else
-                        {
-                            Dictionary<string, string> cookieMap;
-                            if (_currentCookieMap.ContainsKey(domainToUse))
-                                cookieMap = _otherCookieMap[domainToUse];
-                            else
-                            {
-                                var newMap = new Dictionary<string, string>();
-                                _otherCookieMap[domainToUse] = newMap;
-                                cookieMap = newMap;
-                            }
-                            if (cookieMap.ContainsKey(cookieKey) || DoAllowNewCookies)
-                            {
-                                cookieMap[cookieKey] = cookieValue;
-                            }
-                        }
-                    }
-                }
-            }
+            ProcessResponseCookies(method, responseCode, url, headers);
         }
 
+        private bool ProcessResponseCookies(string method, int responseCode, Uri url, HttpHeaders headers)
+        {
+            if (_auth != null && !IsLoggedIn) return false;
+            if (!DoUpdateCookies) return true;
+            var domain = url.Host.ToLowerInvariant();
+            var defaultDomain = domain;
+            var authChanges = new List<PluginAuthCookie>();
+            lock (_currentCookieMap)
+            lock (_otherCookieMap)
+            {
+                foreach (var header in headers.Where(h => h.Key.Equals("set-cookie", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var fields = header.Value?.Split(';');
+                    if (fields == null || fields.Length == 0) continue;
+                    var equals = fields[0].IndexOf('=');
+                    if (equals <= 0) continue;
+                    var name = fields[0].Substring(0, equals).Trim();
+                    var value = fields[0].Substring(equals + 1).Trim();
+                    var attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var field in fields.Skip(1))
+                    {
+                        var index = field.IndexOf('=');
+                        attributes[(index < 0 ? field : field.Substring(0, index)).Trim()] = index < 0 ? "" : field.Substring(index + 1).Trim();
+                    }
+                    var scope = attributes.TryGetValue("domain", out var declared) ? "." + declared.TrimStart('.').ToLowerInvariant() : defaultDomain;
+                    try { if (!domain.MatchesDomain(scope)) continue; }
+                    catch (InvalidOperationException) { continue; }
+                    var expired = value.Length == 0 ||
+                        (attributes.TryGetValue("max-age", out var age) && long.TryParse(age, out var seconds) && seconds <= 0) ||
+                        (!attributes.ContainsKey("max-age") && attributes.TryGetValue("expires", out var expiry) &&
+                            DateTimeOffset.TryParse(expiry, out var until) && until <= DateTimeOffset.UtcNow);
+                    var cookiePolicy = _plugin?.Config.GetPlatformAuthentication()?.CookieRefresh;
+                    var protectedCookie = _auth != null && cookiePolicy?.Any(p => domain.MatchesDomain(p.Key) &&
+                        (p.Value.Cookies.Contains(name) || p.Value.IdentityCookies.Contains(name))) == true;
+                    if (protectedCookie)
+                    {
+                        if (attributes.ContainsKey("partitioned")) continue;
+                        var defaultPath = url.AbsolutePath.Substring(0, Math.Max(0, url.AbsolutePath.LastIndexOf('/')));
+                        var path = attributes.TryGetValue("path", out var declaredPath) ? declaredPath : defaultPath;
+                        double? expiresAt = null;
+                        if (attributes.TryGetValue("max-age", out var lifetime) && long.TryParse(lifetime, out var maxAge))
+                            expiresAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + Math.Clamp(maxAge, -1, 60L * 60 * 24 * 366 * 10);
+                        else if (attributes.TryGetValue("expires", out var expiryText) && DateTimeOffset.TryParse(expiryText, out var expiryDate))
+                            expiresAt = expiryDate.ToUnixTimeSeconds();
+                        var sameSite = attributes.GetValueOrDefault("samesite")?.ToLowerInvariant() switch
+                        { "none" => "None", "lax" => "Lax", "strict" => "Strict", _ => null };
+                        authChanges.Add(new(scope, name, expired ? null : value, path.Length == 0 ? "/" : path,
+                            Secure: attributes.ContainsKey("secure"), HttpOnly: attributes.ContainsKey("httponly"),
+                            ExpiresUnixSeconds: expiresAt, SameSite: sameSite));
+                        continue;
+                    }
+                    var jar = _auth != null || _currentCookieMap.Count != 0 ? _currentCookieMap : _otherCookieMap;
+                    if (!jar.TryGetValue(scope, out var cookies)) jar[scope] = cookies = new();
+                    if (expired) cookies.Remove(name);
+                    else if (cookies.ContainsKey(name) || DoAllowNewCookies) cookies[name] = value;
+                }
+            }
+            if (_auth != null && PluginAuthCookieRefresh.ChangesIdentity(_plugin.Config, url, _auth, authChanges)) return false;
+            PersistResponseAuthCookies(url, authChanges);
+            SyncStoredAuthCookies(url);
+            return true;
+        }
 
         public override void AfterRequest(HttpResponseMessage response)
         {
-            if (DoUpdateCookies)
-            {
-                var domain = response.RequestMessage.RequestUri.Host.ToLower();
-                var domainParts = domain.Split(".");
-                var defaultCookieDomain = "." + string.Join(".", domainParts.Skip(domainParts.Length - 2));
-                foreach(var header in response.Headers)
-                {
-                    if(header.Key.ToLower() == "set-cookie")
-                    {
-                        foreach(var str in header.Value)
-                        {
-                            if (string.IsNullOrEmpty(str))
-                                continue;
-                            var domainToUse = domain;
-                            (var cookieKey, var cookieValue) = CookieStringToPair(str);
-                            if(!string.IsNullOrEmpty(cookieKey) && !string.IsNullOrEmpty(cookieValue))
-                            {
-                                var cookieParts = cookieValue.Split(";");
-                                if (cookieParts.Length == 0)
-                                    continue;
-                                cookieValue = cookieParts[0].Trim();
-                                var cookieVariables = cookieParts.Skip(1).Select((it) =>
-                                {
-                                    var splitIndex = it.IndexOf("=");
-                                    if (splitIndex < 0)
-                                        return (it.Trim().ToLower(), "");
-                                    return (it.Substring(0, splitIndex).ToLower().Trim(), it.Substring(splitIndex + 1).Trim());
-                                }).ToDictionary(x => x.Item1, y => y.Item2);
-                                domainToUse = (cookieVariables.ContainsKey("domain")) ? cookieVariables["domain"].ToLower() : defaultCookieDomain;
-                                if(!domainToUse.StartsWith("."))
-                                    domainToUse = "." + domainToUse;
-                            }
+            ProcessRequest(response.RequestMessage.Method.Method, (int)response.StatusCode,
+                response.RequestMessage.RequestUri, new HttpHeaders(response.Headers));
+        }
 
-                            if((_auth != null || _currentCookieMap.Count != 0))
-                            {
-                                Dictionary<string, string> cookieMap;
-                                if (_currentCookieMap.ContainsKey(domainToUse))
-                                    cookieMap = _currentCookieMap[domainToUse];
-                                else
-                                {
-                                    var newMap = new Dictionary<string, string>();
-                                    _currentCookieMap[domainToUse] = newMap;
-                                    cookieMap = newMap;
-                                }
-                                if(cookieMap.ContainsKey(cookieKey) || DoAllowNewCookies)
-                                    cookieMap[cookieKey] = cookieValue;
-                            }
-                            else
-                            {
-                                Dictionary<string, string> cookieMap;
-                                if (_otherCookieMap.ContainsKey(domainToUse))
-                                    cookieMap = _otherCookieMap[domainToUse];
-                                else
-                                {
-                                    var newMap = new Dictionary<string, string>();
-                                    _otherCookieMap[domainToUse] = newMap;
-                                    cookieMap = newMap;
-                                }
-                                if(cookieMap.ContainsKey(cookieKey) || DoAllowNewCookies)
-                                {
-                                    cookieMap[cookieKey] = cookieValue;
-                                }
-                            }
-                        }
+        private void PersistResponseAuthCookies(Uri uri, IReadOnlyList<PluginAuthCookie> changes)
+        {
+            var descriptor = _plugin?.Descriptor;
+            if (!IsLoggedIn || descriptor == null || !DoApplyCookies || !DoUpdateCookies ||
+                _plugin.Config.GetPlatformAuthentication()?.CookieRefresh == null) return;
+            lock (descriptor.AuthRefreshLock)
+            {
+                var expected = descriptor.AuthEncrypted;
+                if (expected == null) return;
+                var current = descriptor.GetAuth();
+                if (current == null) return;
+                var updated = PluginAuthCookieRefresh.MergeResponseCookies(_plugin.Config, uri, _auth, current, changes, DoAllowNewCookies);
+                if (updated != null && descriptor.TryRefreshAuth(expected, updated, () => { }, _authLoginGeneration))
+                {
+                    var committed = descriptor.AuthEncrypted;
+                    try
+                    {
+                        AuthCookieSource?.ApplyCookies(_plugin.Config, _auth, updated, changes,
+                            () => IsLoggedIn && descriptor.AuthEncrypted == committed);
                     }
+                    catch { }
                 }
             }
         }
-        private static (string, string) CookieStringToPair(string cookie)
-        {
-            var cookieKey = cookie.Substring(0, cookie.IndexOf("="));
-            var cookieVal = cookie.Substring(cookie.IndexOf("=") + 1);
-            return (cookieKey.Trim(), cookieVal.Trim());
-        }
+
+
 
     }
 
