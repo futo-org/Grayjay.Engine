@@ -49,7 +49,9 @@ namespace Grayjay.Engine.Packages
                 var features = new List<string>
                 {
                     "ReloadRequiredException",
-                    "Async"
+                    "Async",
+                    "AsyncHttp",
+                    "AsyncHttpImp"
                 };
                 if (SupportsUMP())
                     features.Add("UMPSource");

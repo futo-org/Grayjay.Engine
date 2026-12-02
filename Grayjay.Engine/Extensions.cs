@@ -27,36 +27,7 @@ namespace Grayjay.Engine
             if (obj.Kind != JavaScriptObjectKind.Promise)
                 throw new InvalidOperationException("Object is not a promise");
 
-            AutoResetEvent ev = new AutoResetEvent(false);
-
-            Exception ex = null;
-
-            object result = null;
-            obj.InvokeMethod("then",
-                (object obj) =>
-                {
-                    result = obj;
-                    ev.Set();
-                },
-                (object rejected) => {
-                    if (rejected is IJavaScriptObject rejectedJs)
-                    {
-                        ex = GrayjayPlugin.GetExceptionFromV8(config, rejectedJs);
-                        ev.Set();
-                    }
-                    else
-                    {
-                        ex = new Exception("Promise was rejected: " + rejected.ToString());
-                        ev.Set();
-                    }
-                });
-
-            ev.WaitOne();
-
-            if (ex != null)
-                throw ex;
-
-            return result;
+            return obj.ToV8ValueObjectAsync<object>(config).GetAwaiter().GetResult();
         }
 
         public static Task<T> ToV8ValueObjectAsync<T>(this IJavaScriptObject obj, PluginConfig config)
@@ -64,49 +35,30 @@ namespace Grayjay.Engine
             if (obj.Kind != JavaScriptObjectKind.Promise)
                 throw new InvalidOperationException("Object is not a promise");
 
-            TaskCompletionSource<T> source = new TaskCompletionSource<T>();
+            GrayjayPlugin.GetEnginePlugin(obj.Engine)?.RecordPromiseWait();
+            TaskCompletionSource<T> source = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             obj.InvokeMethod("then",
-                (object obj) => source.SetResult((T)obj),
+                (object obj) => source.TrySetResult((T)obj),
                 (object rejected) => {
                     Exception ex = null;
 
                     if (rejected is IJavaScriptObject rejectedJs)
                         ex = GrayjayPlugin.GetExceptionFromV8(config, rejectedJs);
                     else
-                        ex = new Exception("Promise was rejected: " + rejected.ToString());
+                        ex = new Exception("Promise was rejected: " + (rejected?.ToString() ?? "null"));
 
                     if (!source.Task.IsCompleted && !source.Task.IsFaulted)
-                        source.SetException(ex);
+                        source.TrySetException(ex);
                 });
 
-            return source.Task;
+            var plugin = GrayjayPlugin.GetEnginePlugin(obj.Engine);
+            return plugin != null ? source.Task.WaitAsync(plugin.StoppedToken) : source.Task;
         }
         public static Task<T> ToV8ValueObjectAsync<T>(this IJavaScriptObject obj, PluginConfig config, out V8PromiseMetadata promiseMeta)
         {
-            if (obj.Kind != JavaScriptObjectKind.Promise)
-                throw new InvalidOperationException("Object is not a promise");
-
-            TaskCompletionSource<T> source = new TaskCompletionSource<T>();
-
-            obj.InvokeMethod("then",
-                (object obj) => source.SetResult((T)obj),
-                (object rejected) => {
-                    Exception ex = null;
-
-                    if (rejected is IJavaScriptObject rejectedJs)
-                        ex = GrayjayPlugin.GetExceptionFromV8(config, rejectedJs);
-                    else
-                        ex = new Exception("Promise was rejected: " + rejected.ToString());
-
-                    if (!source.Task.IsCompleted && !source.Task.IsFaulted)
-                        source.SetException(ex);
-                });
-
-            var metadata = V8Converter.ConvertValue<V8PromiseMetadata>(GrayjayPlugin.GetEnginePlugin(obj.Engine), obj);
-
-            promiseMeta = metadata;
-            return source.Task;
+            promiseMeta = V8Converter.ConvertValue<V8PromiseMetadata>(GrayjayPlugin.GetEnginePlugin(obj.Engine), obj);
+            return obj.ToV8ValueObjectAsync<T>(config);
         }
 
         public static object InvokeV8(this IJavaScriptObject obj, PluginConfig config, string method, params object[] args)

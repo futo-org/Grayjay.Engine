@@ -51,7 +51,13 @@ namespace Grayjay.Engine
 
         private object _busyLock = new object();
         private int _busyCount = 0;
-        public bool IsBusy => _busyCount > 0;
+        private CancellationTokenSource _stopped = new();
+        internal CancellationToken StoppedToken => _stopped.Token;
+        public bool IsBusy => Volatile.Read(ref _busyCount) > 0;
+        // Cumulative: once a plugin has used promises, its pools can prefer reusing async clients.
+        private long _promiseWaitCount;
+        public long PromiseWaitCount => Interlocked.Read(ref _promiseWaitCount);
+        internal void RecordPromiseWait() => Interlocked.Increment(ref _promiseWaitCount);
 
         public virtual string ID => Config?.ID;
 
@@ -211,6 +217,8 @@ namespace Grayjay.Engine
 
         public void Initialize()
         {
+            if (_stopped.IsCancellationRequested)
+                _stopped = new CancellationTokenSource();
             List<string> startupLogs = new List<string>();
             var startupLogging = (PluginConfig config, string logs) =>
             {
@@ -402,6 +410,8 @@ namespace Grayjay.Engine
         {
             lock (_enableLock)
             {
+                if (IsEnabled)
+                    return;
                 if (!IsInitialized)
                     throw new InvalidOperationException("Call Initialize first");
 
@@ -415,7 +425,9 @@ namespace Grayjay.Engine
                 });
                 string enableCall = $"source.enable({SerializeConfig()}, parseSettings({SerializeSettings()}), {SerializeParameter(_savedState)})";
                 Stopwatch w = Stopwatch.StartNew();
-                RawExecute(enableCall);
+                var result = RawEvaluate(enableCall);
+                if (result is IJavaScriptObject promise && promise.Kind == JavaScriptObjectKind.Promise)
+                    promise.ToV8ValueObjectBlocking(Config);
 
                 if(_declareOnEnable.ContainsKey("__reloadData"))
                 {
@@ -437,6 +449,7 @@ namespace Grayjay.Engine
 
         public virtual void Disable()
         {
+            _stopped.Cancel();
             try
             {
                 OnStopped?.Invoke(this);
@@ -446,10 +459,10 @@ namespace Grayjay.Engine
             IsEnabled = false;
             if(_engine != null)
                 _activePlugins.TryRemove(_engine, out _);
-            _engine?.Dispose();
-            _engine = null;
             foreach (Package package in _packages ?? new List<Package>())
                 package.Dispose();
+            _engine?.Dispose();
+            _engine = null;
             _packages.Clear();
         }
 

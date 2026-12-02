@@ -32,6 +32,7 @@ namespace Grayjay.Engine.Packages
             "content-encoding","content-disposition","connection"
         };
 
+        private AsyncHttp _async;
         private readonly PackageHttpImpClient _client;
         private readonly PackageHttpImpClient _clientAuth;
 
@@ -46,6 +47,7 @@ namespace Grayjay.Engine.Packages
         public override void Initialize(V8ScriptEngine engine)
         {
             engine.AddHostObject(VariableName, this);
+            _async = new AsyncHttp(engine);
         }
 
         [ScriptMember("socket")]
@@ -111,8 +113,35 @@ namespace Grayjay.Engine.Packages
             return RequestWithBody("POST", url, body, headers, auth, useByteResponses, options);
         }
 
-        internal ImpResponse Perform(RequestDescriptor d, PackageHttpImpClient client = null)
+        [ScriptMember("requestAsync")]
+        public object RequestAsync(string method, string url, ScriptObject headers = null, bool useAuth = false, bool useByteResponses = false, ScriptObject options = null)
+            => GetDefaultClient(useAuth).RequestAsync(method, url, headers, useByteResponses, options);
+
+        [ScriptMember("requestWithBodyAsync")]
+        public object RequestWithBodyAsync(string method, string url, object body, ScriptObject headers = null, bool useAuth = false, bool useByteResponses = false, ScriptObject options = null)
+            => GetDefaultClient(useAuth).RequestWithBodyAsync(method, url, body, headers, useByteResponses, options);
+
+        [ScriptMember]
+        public object GETAsync(string url, ScriptObject headers = null, bool useAuth = false, bool useByteResponses = false, ScriptObject options = null)
+            => RequestAsync("GET", url, headers, useAuth, useByteResponses, options);
+
+        [ScriptMember]
+        public object POSTAsync(string url, object body, ScriptObject headers = null, bool useAuth = false, bool useByteResponses = false, ScriptObject options = null)
+            => RequestWithBodyAsync("POST", url, body, headers, useAuth, useByteResponses, options);
+
+        private object PrepareAsyncResult(object result)
         {
+            if (result is ImpBytesResponse bytes)
+                return new ImpJSBytesResponse(_plugin, bytes.Code, bytes.BodyBytes, bytes.Headers, bytes.Url);
+            if (result is ImpResponse[] responses)
+                return responses.Select(x => PrepareAsyncResult(x)).ToScriptArray(_plugin.GetUnderlyingEngine());
+            return result;
+        }
+
+        internal ImpResponse Perform(RequestDescriptor d, PackageHttpImpClient client = null, bool scriptBytes = true)
+        {
+            if (d.Method == "DUMMY")
+                return null;
             if (!_plugin.Config.IsUrlAllowed(d.Url))
                 throw new ScriptImplementationException(_plugin.Config, $"Attempted to access non-whitelisted url: {d.Url}\nAdd it to your config");
 
@@ -125,7 +154,8 @@ namespace Grayjay.Engine.Packages
             {
                 null => Array.Empty<byte>(),
                 string s => Encoding.UTF8.GetBytes(s),
-                ITypedArray a => a.ArrayBuffer.GetBytes(),
+                byte[] b => b,
+                ITypedArray a => a.GetBytes(),
                 JArray ja => ja.Select(x => (byte)(int)x).ToArray(),
                 _ => throw new NotImplementedException("Unsupported body type " + d.Body?.GetType()?.Name)
             };
@@ -154,7 +184,9 @@ namespace Grayjay.Engine.Packages
             var sanitized = SanitizeResponseHeaders(resHeaders, onlyWhitelisted: client.UseAuth || !_plugin.Config.AllowAllHttpHeaderAccess);
             if (d.ReturnType == ReturnType.Bytes)
             {
-                return new ImpJSBytesResponse(_plugin, res.Status, res.BodyBytes ?? Array.Empty<byte>(), sanitized.ToDictionaryList(), res.EffectiveUrl);
+                return scriptBytes
+                    ? new ImpJSBytesResponse(_plugin, res.Status, res.BodyBytes ?? Array.Empty<byte>(), sanitized.ToDictionaryList(), res.EffectiveUrl)
+                    : new ImpBytesResponse(res.Status, res.BodyBytes ?? Array.Empty<byte>(), sanitized.ToDictionaryList(), res.EffectiveUrl);
             }
             else
             {
@@ -190,7 +222,7 @@ namespace Grayjay.Engine.Packages
 
         public override void Dispose()
         {
-
+            _async?.Dispose();
         }
 
         [NoDefaultScriptAccess]
@@ -223,6 +255,13 @@ namespace Grayjay.Engine.Packages
 
             public ImpStringResponse(int code, string body = null, Dictionary<string, List<string>> headers = null, string url = null)
                 : base(code, headers, url) => BodyString = body;
+        }
+
+        private sealed class ImpBytesResponse : ImpResponse
+        {
+            public byte[] BodyBytes { get; }
+            public ImpBytesResponse(int code, byte[] body, Dictionary<string, List<string>> headers, string url)
+                : base(code, headers, url) => BodyBytes = body;
         }
 
         [NoDefaultScriptAccess]
@@ -339,6 +378,19 @@ namespace Grayjay.Engine.Packages
                     Method = "DUMMY"
                 });
                 return this;
+            }
+
+            [ScriptMember("executeAsync")]
+            public object ExecuteAsync()
+            {
+                var requests = _descriptors.Select(d => new RequestDescriptor
+                {
+                    Method = d.Method, Url = d.Url, Headers = d.Headers == null ? null : new HttpHeaders(d.Headers),
+                    Body = AsyncHttp.SnapshotBody(d.Body), UseAuth = d.UseAuth, ReturnType = d.ReturnType,
+                    TimeoutMs = d.TimeoutMs, ImpersonateTarget = d.ImpersonateTarget, UseBuiltInHeaders = d.UseBuiltInHeaders
+                }).ToArray();
+                return _package._async.Run(() => requests.AsParallel().AsOrdered()
+                    .Select(d => _package.Perform(d, scriptBytes: false)).ToArray(), _package.PrepareAsyncResult);
             }
 
             [ScriptMember("execute")]
@@ -491,6 +543,34 @@ namespace Grayjay.Engine.Packages
             {
                 return RequestWithBody("POST", url, body, headers, useByteResponses, options);
             }
+
+            [ScriptMember("requestAsync")]
+            public object RequestAsync(string method, string url, ScriptObject headers = null, bool useByteResponses = false, ScriptObject options = null)
+                => RequestWithBodyAsync(method, url, null, headers, useByteResponses, options);
+
+            [ScriptMember("requestWithBodyAsync")]
+            public object RequestWithBodyAsync(string method, string url, object body, ScriptObject headers = null, bool useByteResponses = false, ScriptObject options = null)
+            {
+                var map = headers?.ToDictionary<string>() ?? new Dictionary<string, string>();
+                ApplyDefaults(map);
+                var descriptor = new RequestDescriptor
+                {
+                    Method = method, Url = url, Headers = new HttpHeaders(map), Body = AsyncHttp.SnapshotBody(body),
+                    UseAuth = UseAuth, ReturnType = useByteResponses ? ReturnType.Bytes : ReturnType.String,
+                    ImpersonateTarget = DefaultImpersonateTarget, UseBuiltInHeaders = DefaultUseBuiltInHeaders,
+                    TimeoutMs = DefaultTimeoutMs
+                };
+                ApplyOptionsToDescriptor(descriptor, options);
+                return _owner._async.Run(() => _owner.Perform(descriptor, this, scriptBytes: false), _owner.PrepareAsyncResult);
+            }
+
+            [ScriptMember]
+            public object GETAsync(string url, ScriptObject headers = null, bool useByteResponses = false, ScriptObject options = null)
+                => RequestAsync("GET", url, headers, useByteResponses, options);
+
+            [ScriptMember]
+            public object POSTAsync(string url, object body, ScriptObject headers = null, bool useByteResponses = false, ScriptObject options = null)
+                => RequestWithBodyAsync("POST", url, body, headers, useByteResponses, options);
 
             private void ApplyDefaults(Dictionary<string, string> map)
             {
