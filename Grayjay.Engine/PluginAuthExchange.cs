@@ -16,6 +16,7 @@ public sealed class PluginAuthExchangeOptions
     public Dictionary<string, string> Headers { get; set; } = new();
     public string? Body { get; set; }
     public JsonNode? Json { get; set; }
+    public Dictionary<string, string>? Form { get; set; }
     public Dictionary<string, PluginAuthExchangeStore> Store { get; set; } = new();
     public string? ImpersonateTarget { get; set; }
     public bool? UseBuiltInHeaders { get; set; }
@@ -234,23 +235,28 @@ public partial class PluginHttpClient
             if (_renewalFailed && _renewalUnauthorized && !_renewalRetryForbidden && _privateExchangesCompleted == 0)
                 _renewalFailed = false;
             if (_renewalFailed || _renewalRetryForbidden) return false;
-            if (!IsLoggedIn || options.Body != null && options.Json != null ||
+            if (!IsLoggedIn || new object?[] { options.Body, options.Json, options.Form }.Count(value => value != null) > 1 ||
                 !Uri.TryCreate(options.Url, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.UserInfo != "" || uri.Fragment != "" ||
                 !_plugin.Config.IsUrlAllowed(options.Url)) throw new InvalidOperationException();
             var descriptor = _plugin.Descriptor;
             var exchangeExpected = descriptor.AuthEncrypted;
             var auth = descriptor.GetAuth() ?? throw new InvalidOperationException();
-            if (options.FollowRedirects && (options.Method != "GET" || options.Body != null || options.Json != null ||
+            if (options.FollowRedirects && (options.Method != "GET" || options.Body != null || options.Json != null || options.Form != null ||
                 !PluginAuthExchange.ApprovedRedirect(_plugin.Config, _auth, auth, uri))) throw new InvalidOperationException();
             var bindings = _plugin.Config.GetPlatformAuthentication()?.Credentials ?? new();
             var used = new Dictionary<string, string>();
             if (options.Headers.Keys.Any(k => k.Equals("Cookie", StringComparison.OrdinalIgnoreCase))) throw new InvalidOperationException();
             if (options.Body?.Contains("{{credential:", StringComparison.Ordinal) == true) throw new InvalidOperationException();
-            var body = options.Json == null ? options.Body : PluginAuthExchange.Substitute(options.Json, auth, bindings, uri, used)?.ToJsonString();
+            // Form values follow the JSON string rule: literal text or exactly one credential marker.
+            var body = options.Json != null ? PluginAuthExchange.Substitute(options.Json, auth, bindings, uri, used)?.ToJsonString()
+                : options.Form != null ? string.Join("&", options.Form.Select(field =>
+                    System.Net.WebUtility.UrlEncode(field.Key) + "=" + System.Net.WebUtility.UrlEncode(PluginAuthExchange.Resolve(field.Value, auth, bindings, uri, used))))
+                : options.Body;
             if (options.Headers.Keys.Select(k => k.ToLowerInvariant()).Distinct().Count() != options.Headers.Count) throw new InvalidOperationException();
             var headers = new HttpHeaders(options.Headers.Select(p => new KeyValuePair<string, string>(p.Key, PluginAuthExchange.Resolve(p.Value, auth, bindings, uri, used))));
             if (headers.Any(h => h.Value.IndexOfAny(new[] {'\r', '\n'}) >= 0) || System.Text.Encoding.UTF8.GetByteCount(body ?? "") > 1024 * 1024) throw new InvalidOperationException();
             if (options.Json != null && !headers.Contains("Content-Type")) headers.Add("Content-Type", "application/json");
+            if (options.Form != null && !headers.Contains("Content-Type")) headers.Add("Content-Type", "application/x-www-form-urlencoded");
             stage = "target approval";
             foreach (var (target, store) in options.Store)
             {
