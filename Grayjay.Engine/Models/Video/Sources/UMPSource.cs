@@ -3,6 +3,7 @@ using Microsoft.ClearScript.JavaScript;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Text.Json.Serialization;
 
 namespace Grayjay.Engine.Models.Video.Sources
@@ -179,8 +180,21 @@ namespace Grayjay.Engine.Models.Video.Sources
         public string Container => CONTAINER;
         public string Codec => "";
 
+        [JsonIgnore]
+        public bool HasReloadedSource => _obj != null && _obj.HasFunction("getReloadedSource");
+
+        private readonly long? _loginGeneration;
+
+        public async Task<UMPSource?> GetReloadedSource(string context)
+        {
+            if (!HasReloadedSource || _plugin.Descriptor?.AuthLoginGeneration != _loginGeneration) return null;
+            var result = await _obj.InvokeV8Async(_plugin.Config, "getReloadedSource", context);
+            if (_plugin.Descriptor?.AuthLoginGeneration != _loginGeneration) return null;
+            return result is IJavaScriptObject obj ? V8Converter.ConvertValue<IVideoSource>(_plugin, obj) as UMPSource : null;
+        }
+
         public UMPSource() { }
-        public UMPSource(GrayjayPlugin plugin, IJavaScriptObject obj) : base(plugin, obj) { }
+        public UMPSource(GrayjayPlugin plugin, IJavaScriptObject obj) : base(plugin, obj) { _loginGeneration = plugin.Descriptor?.AuthLoginGeneration; }
 
         public List<UMPVideoFormatSource> GetVideoFormatSources() =>
             VideoFormats.OrderByDescending(x => (long)x.Height * 100000 + x.Bitrate)
