@@ -1,4 +1,4 @@
-﻿using Grayjay.Engine.Exceptions;
+using Grayjay.Engine.Exceptions;
 using Grayjay.Engine.Models.Capabilities;
 using Grayjay.Engine.Models.Channel;
 using Grayjay.Engine.Models.Comments;
@@ -1277,7 +1277,7 @@ namespace Grayjay.Engine
             _plugin = plugin;
             _renewalHandler = renewalHandler;
             _authLoginGeneration = plugin?.Descriptor.AuthLoginGeneration;
-            UseCookies = false;
+            UseCookies = auth == null;
             _auth = auth;
             _currentHeaderMap = (auth?.Headers ?? new()).ToDictionary(p => p.Key, p => new Dictionary<string, string>(p.Value));
             _captcha = captcha;
