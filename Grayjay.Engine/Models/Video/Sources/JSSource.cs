@@ -25,7 +25,7 @@ namespace Grayjay.Engine.Models.Video.Sources
 
         public bool HasLicenseRequestExecutor { get; private set; }
 
-        public bool HasFallbackSource { get; private set; }
+        public virtual bool HasFallbackSource { get; private set; }
 
         public virtual bool CanSerialize { get; } = true;
 
@@ -49,7 +49,7 @@ namespace Grayjay.Engine.Models.Video.Sources
             HasFallbackSource = obj.HasFunction("getFallbackSource");
         }
 
-        public VideoDescriptor? GetFallbackSource()
+        public virtual VideoDescriptor? GetFallbackSource()
         {
             if (!HasFallbackSource || _obj == null)
                 return null;
