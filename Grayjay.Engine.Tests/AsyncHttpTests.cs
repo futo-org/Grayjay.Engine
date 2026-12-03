@@ -163,6 +163,22 @@ public class AsyncHttpTests
     [DataRow("http")]
     [DataRow("httpimp")]
     [Timeout(15000)]
+    public void ClientMethodsTakeUseByteResponsesThird(string api)
+    {
+        using var server = new LocalServer();
+        using var plugin = CreatePlugin();
+        string url = server.Url;
+        plugin.RawExecute($"var client = {api}.getDefaultClient(true);");
+        Assert.AreEqual("0,128,255", (string)plugin.RawEvaluate($"Array.from(new Uint8Array(client.GET('{url}/bytes', {{}}, true).body)).join(',')"));
+        Assert.AreEqual("1,2", (string)plugin.RawEvaluate($"Array.from(new Uint8Array(client.POST('{url}/echo', new Uint8Array([1,2]), {{}}, true).body)).join(',')"));
+        Assert.AreEqual("0,128,255", Await(plugin, $"client.GETAsync('{url}/bytes', {{}}, true).then(r => Array.from(new Uint8Array(r.body)).join(','))"));
+        Assert.AreEqual("1,2", Await(plugin, $"client.POSTAsync('{url}/echo', new Uint8Array([1,2]), {{}}, true).then(r => Array.from(new Uint8Array(r.body)).join(','))"));
+    }
+
+    [DataTestMethod]
+    [DataRow("http")]
+    [DataRow("httpimp")]
+    [Timeout(15000)]
     public void SnapshotsInputsAppliesClientDefaultsAndAuthAndFiltersHeaders(string api)
     {
         using var server = new LocalServer();
