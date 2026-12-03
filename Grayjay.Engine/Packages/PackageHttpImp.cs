@@ -572,7 +572,6 @@ namespace Grayjay.Engine.Packages
             public object GET(
                 string url,
                 ScriptObject headers,
-                bool auth = false,
                 bool useByteResponses = false,
                 ScriptObject options = null)
             {
@@ -584,7 +583,6 @@ namespace Grayjay.Engine.Packages
                 string url,
                 object body,
                 ScriptObject headers,
-                bool auth = false,
                 bool useByteResponses = false,
                 ScriptObject options = null)
             {

@@ -114,15 +114,15 @@ namespace Grayjay.Engine.Packages
         public object GET(string url, ScriptObject headers, bool auth = false, bool useByteResponses = false, ScriptObject options = null)
         {
             return (auth) ?
-                _clientAuth.GET(url, headers, auth, useByteResponses, options) :
-                _client.GET(url, headers, auth, useByteResponses, options);
+                _clientAuth.GET(url, headers, useByteResponses, options) :
+                _client.GET(url, headers, useByteResponses, options);
         }
         [ScriptMember]
         public object POST(string url, object body, IScriptObject headers, bool auth = false, bool useByteResponses = false, ScriptObject options = null)
         {
             return (auth) ?
-                _clientAuth.POST(url, body, headers, auth, useByteResponses, options) :
-                _client.POST(url, body, headers, auth, useByteResponses, options);
+                _clientAuth.POST(url, body, headers, useByteResponses, options) :
+                _client.POST(url, body, headers, useByteResponses, options);
         }
 
         [ScriptMember("requestAsync")]
@@ -512,7 +512,7 @@ namespace Grayjay.Engine.Packages
 
 
             [ScriptMember]
-            public object GET(string url, ScriptObject headers, bool auth = false, bool useByteResponses = false, ScriptObject options = null)
+            public object GET(string url, ScriptObject headers, bool useByteResponses = false, ScriptObject options = null)
             {
                 return _package.RequestInternal(new RequestDescriptor()
                 {
@@ -520,12 +520,11 @@ namespace Grayjay.Engine.Packages
                     Method = "GET",
                     Url = url,
                     Headers = HttpHeaders.FromScriptObject(headers),
-                    UseAuth = auth,
                     ReturnType = (useByteResponses) ? ReturnType.Bytes : ReturnType.String
                 }, this);
             }
             [ScriptMember]
-            public object POST(string url, object body, IScriptObject headers, bool auth = false, bool useByteResponses = false, ScriptObject options = null)
+            public object POST(string url, object body, IScriptObject headers, bool useByteResponses = false, ScriptObject options = null)
             {
                 if (body is string)
                 {
@@ -535,7 +534,6 @@ namespace Grayjay.Engine.Packages
                         Method = "POST",
                         Url = url,
                         Headers = HttpHeaders.FromScriptObject(headers),
-                        UseAuth = auth,
                         Body = (string)body,
                         ReturnType = (useByteResponses) ? ReturnType.Bytes : ReturnType.String
                     }, this);
@@ -548,7 +546,6 @@ namespace Grayjay.Engine.Packages
                         Method = "POST",
                         Url = url,
                         Headers = HttpHeaders.FromScriptObject(headers),
-                        UseAuth = auth,
                         Body = tbody.ArrayBuffer.GetBytes(),
                         ReturnType = (useByteResponses) ? ReturnType.Bytes : ReturnType.String
                     }, this);
@@ -561,7 +558,6 @@ namespace Grayjay.Engine.Packages
                         Method = "POST",
                         Url = url,
                         Headers = HttpHeaders.FromScriptObject(headers),
-                        UseAuth = auth,
                         Body = jabody.Select(x => (byte)((int)x)).ToArray(),
                         ReturnType = (useByteResponses) ? ReturnType.Bytes : ReturnType.String
                     }, this);
