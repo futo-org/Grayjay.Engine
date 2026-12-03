@@ -160,5 +160,42 @@ public class PrivateAuthExchangeTests
         });
         Assert.AreEqual(false,missing.RawEvaluate("bridge.renewAuth()"));Assert.AreEqual(0,missingHandler.Calls);
     }
+    private const string FormFields = """
+        delete options.json; delete options.headers['Content-Type'];
+        options.form = {client_id:'public app', grant_type:'refresh_token', refresh_token:'{{credential:refresh}}'};
+        options.store = {authorization:{fromJson:['access_token'],prefix:'Bearer ',required:true,applyTo:{header:'Authorization',domain:'api.example.com'}},refresh:{fromJson:['refresh_token']}};
+        """;
+    [TestMethod] public void FormFieldsAreEncodedAndRotatedTokensAreStored()
+    {
+        foreach (var backend in new[]{"http","httpimp"})
+        {
+            var handler = new Handler(request => {
+                Assert.AreEqual("application/x-www-form-urlencoded",request.Content!.Headers.ContentType!.MediaType);
+                var fields = request.Content.ReadAsStringAsync().Result.Split('&').Select(field => field.Split('=',2)).ToDictionary(pair => WebUtility.UrlDecode(pair[0]),pair => WebUtility.UrlDecode(pair[1]));
+                CollectionAssert.AreEqual(new[]{"client_id","grant_type","refresh_token"},fields.Keys.ToArray());
+                Assert.AreEqual("public app",fields["client_id"]);Assert.AreEqual("refresh_token",fields["grant_type"]);Assert.AreEqual(Refresh,fields["refresh_token"]);
+                return Reply("{\"access_token\":\"new-access-secret\",\"refresh_token\":\"new-refresh-secret\"}"); });
+            using var plugin = Create(Callback(backend,fields:FormFields),handler);
+            Assert.AreEqual(true,plugin.RawEvaluate("bridge.renewAuth()"));Assert.AreEqual(1,handler.Calls);
+            Assert.AreEqual("Bearer new-access-secret",plugin.Descriptor.GetAuth().Headers["api.example.com"]["Authorization"]);
+            Assert.AreEqual("new-refresh-secret",plugin.Descriptor.GetAuth().Credentials["selected-account-refresh"]);
+            var visible=(string)plugin.RawEvaluate("visible");Assert.IsFalse(visible.Contains(Refresh)||visible.Contains("new-access-secret")||visible.Contains("new-refresh-secret"));
+        }
+    }
+    [TestMethod] public void FormKeepsPluginContentTypeAndRejectsOtherBodiesRedirectsAndEmbeddedMarkers()
+    {
+        string? contentType = null;
+        var accepted = new Handler(request => { contentType = request.Content!.Headers.ContentType!.ToString(); return Reply("{\"access_token\":\"new-access-secret\"}"); });
+        using (var plugin = Create(Callback(fields:FormFields + "options.headers['content-type']='application/x-www-form-urlencoded; charset=UTF-8';"),accepted))
+            Assert.AreEqual(true,plugin.RawEvaluate("bridge.renewAuth()"));
+        Assert.AreEqual("application/x-www-form-urlencoded; charset=UTF-8",contentType);
+        var handler=new Handler(_=>throw new AssertFailedException("Invalid form exchange must be rejected before transport"));
+        foreach (var fields in new[]{"options.json={a:'b'};","options.body='a=b';","options.method='GET';options.followRedirects=true;","options.form.refresh_token='prefix {{credential:refresh}}';"})
+        {
+            using var plugin=Create(Callback(fields:FormFields+fields),handler);
+            Assert.AreEqual(false,plugin.RawEvaluate("bridge.renewAuth()"));
+        }
+        Assert.AreEqual(0,handler.Calls);
+    }
 
 }
