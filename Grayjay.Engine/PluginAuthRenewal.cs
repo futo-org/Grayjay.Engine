@@ -29,9 +29,9 @@ public partial class PluginHttpClient
     private int _renewalRequestCount;
     internal bool RenewalDeadlineExceeded => _renewalTimeout?.IsCancellationRequested == true;
 
-    public bool RenewAuth() => RunAuthRenewal(() => _plugin.HasAuthRenewalCallback && _plugin.InvokeAuthRenewalCallback());
+    public bool RenewAuth() => RunAuthRenewal(() => _plugin.InvokeAuthRenewalCallback(), requireCallback: true);
 
-    private bool RunAuthRenewal(Func<bool> callback)
+    private bool RunAuthRenewal(Func<bool> callback, bool requireCallback = false)
     {
         var descriptor = _plugin?.Descriptor;
         Logger.Info<PluginHttpClient>($"Authentication renewal requested [{_plugin?.Config.ID}]");
@@ -40,6 +40,7 @@ public partial class PluginHttpClient
         {
             try
             {
+                if (requireCallback && !_plugin.HasAuthRenewalCallback) return false;
                 SyncStoredAuthHeaders();
                 var expected = descriptor.AuthEncrypted;
                 var before = descriptor.GetAuth();
