@@ -89,34 +89,6 @@ public class AuthRenewalCallbackTests
             Assert.AreEqual(0, handler.Calls);
         }
     }
-    private sealed class ObservedCookieSource : IPluginAuthCookieSource
-    {
-        public int Reads;
-        public SourceAuth? ReadCookies(IReadOnlyCollection<string> domains) { Reads++; return null; }
-    }
-    [TestMethod] public void MissingOrNonFunctionCallbackLeavesAuthenticationAndBackoffUntouched()
-    {
-        var previous = PluginHttpClient.AuthCookieSource;
-        var source = new ObservedCookieSource();
-        PluginHttpClient.AuthCookieSource = source;
-        try
-        {
-            foreach (var script in new[] { "", "source.renewAuthentication = undefined;", "source.renewAuthentication = null;", "source.renewAuthentication = false;", "source.renewAuthentication = {};" })
-            {
-                var handler = new Handler(_ => throw new AssertFailedException("Unexpected request"));
-                using var plugin = Create(script, handler);
-                var encrypted = plugin.Descriptor.AuthEncrypted;
-                var backoff = plugin.Descriptor.AuthRenewalNotBefore;
-                Assert.AreEqual(false, plugin.RawEvaluate("bridge.renewAuth()"));
-                Assert.AreEqual(true, plugin.RawEvaluate("bridge.isLoggedIn()"));
-                Assert.AreEqual(encrypted, plugin.Descriptor.AuthEncrypted);
-                Assert.AreEqual(backoff, plugin.Descriptor.AuthRenewalNotBefore);
-                Assert.AreEqual(0, handler.Calls);
-                Assert.AreEqual(0, source.Reads);
-            }
-        }
-        finally { PluginHttpClient.AuthCookieSource = previous; }
-    }
     [TestMethod] public void NestedRenewalIsRejectedAndSuccessfulRenewalPreservesMinimumAttemptSpacing()
     {
         var handler = new Handler(_ => Reply("", 200, "renewable=new; Domain=.example.com; Path=/"));

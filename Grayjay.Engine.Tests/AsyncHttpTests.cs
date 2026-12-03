@@ -81,7 +81,6 @@ public class AsyncHttpTests
             }
             catch (HttpListenerException) { }
             catch (ObjectDisposedException) { }
-            catch (InvalidOperationException) when (!_listener.IsListening) { }
             finally { context.Response.Close(); }
         }
 
