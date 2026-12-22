@@ -63,18 +63,15 @@ namespace Grayjay.Engine.Packages
             }
 
             var proc = Process ?? throw new InvalidOperationException("Can't use PackageBrowser without setting CEF process.");
-            var win = proc.CreateWindowAsync(
-                url: "about:blank",
-                minimumWidth: 320,
-                minimumHeight: 240,
-                preferredWidth: 800,
-                preferredHeight: 600,
-                shown: false,
-                developerToolsEnabled: false,
-                proxyRequests: false,
-                modifyRequests: false,
-                logConsole: false
-            ).GetAwaiter().GetResult();
+            var win = proc.CreateWindowAsync(new WindowCreateOptions
+            {
+                Url = "about:blank",
+                MinimumWidth = 320,
+                MinimumHeight = 240,
+                PreferredWidth = 800,
+                PreferredHeight = 600,
+                Shown = false
+            }).GetAwaiter().GetResult();
             win.HideAsync().GetAwaiter().GetResult();
             //win.SetDevelopmentToolsVisibleAsync(true).GetAwaiter().GetResult();
 
