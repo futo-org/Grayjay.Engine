@@ -19,6 +19,7 @@ namespace Grayjay.Engine.Models.Detail
     [JsonDerivedType(typeof(VideoLocal))]
     public class PlatformVideoDetails : PlatformVideo, IPlatformContentDetails
     {
+        private bool _hasGetContentChapters;
         private bool _hasGetContentRecommendations = false;
         private bool _hasGetVODEvents = false;
         private bool _hasGetPlaybackTracker = false;
@@ -51,6 +52,7 @@ namespace Grayjay.Engine.Models.Detail
         public PlatformVideoDetails() : base(null) { }
         public PlatformVideoDetails(GrayjayPlugin plugin, IJavaScriptObject obj) : base(obj)
         {
+            _hasGetContentChapters = obj.HasFunction("getContentChapters");
             _hasGetContentRecommendations = obj.HasFunction("getContentRecommendations");
             _hasGetVODEvents = obj.HasFunction("getVODEvents");
             _hasGetPlaybackTracker = obj.HasFunction("getPlaybackTracker");
@@ -58,6 +60,16 @@ namespace Grayjay.Engine.Models.Detail
             _config = plugin.Config;
         }
 
+
+        public List<Chapter>? GetContentChapters()
+        {
+            var underlying = GetUnderlyingObject();
+            if (!_hasGetContentChapters || underlying == null)
+                return null;
+
+            var chapters = underlying.InvokeV8(_config, "getContentChapters") as IJavaScriptObject;
+            return chapters == null ? null : V8Converter.ConvertValue<List<Chapter>>(GrayjayPlugin.GetEnginePlugin(underlying.Engine), chapters);
+        }
 
         public IPager<PlatformContent> GetContentRecommendations()
         {
